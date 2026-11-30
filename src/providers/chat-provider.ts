@@ -67,6 +67,10 @@ import {
   renderTranscript,
 } from '../lib/domain/compaction.js';
 import { createReviewGate, type ReviewGate } from './review-gate.js';
+import {
+  assessTurnDiscipline,
+  type TurnToolCall,
+} from '../lib/domain/turn-discipline.js';
 import { OutputBudget } from '../lib/domain/output-budget.js';
 import { pumpProviderStream, ReplyLoopError } from './stream-pump.js';
 import { mapToolsToMiniMax, mapToolModeToChoice } from '../lib/domain/tools.js';
@@ -618,7 +622,20 @@ export class ChatProvider implements vscode.LanguageModelChatProvider {
     }
     const cacheTtl = this.readCacheTtl();
     // User-overridable system prompt.
-    const systemPrompt = this.readSystemPromptOverride();
+    let systemPrompt = this.readSystemPromptOverride();
+
+    // Turn discipline: when the turn has made nothing but reads, or has
+    // made the same call over and over, tell the model to stop and act.
+    // The directive rides on the system prompt because that is the one
+    // place a standing instruction survives every turn of the loop.
+    const discipline = assessTurnDiscipline(collectCurrentTurnToolCalls(messages));
+    if (discipline.stalled && discipline.directive !== undefined) {
+      systemPrompt = `${systemPrompt}\n\n${discipline.directive}`;
+      this.logger.info('Turn discipline guard fired', {
+        readRun: discipline.readRun,
+        repeatedCall: discipline.repeatedCall,
+      });
+    }
 
     // Build the request (conditionally include tools/toolChoice/sampling)
     const request: MiniMaxCompletionRequest = {
@@ -2125,4 +2142,55 @@ function collectHistoryReferencedToolNames(
     }
   }
   return Array.from(names);
+}
+
+/**
+ * The tool calls the current turn has already made.
+ *
+ * The host hands the provider the whole conversation on every round of
+ * the agent loop, so the calls made so far in THIS turn are the trailing
+ * run of tool calls after the last user message. Earlier turns' calls are
+ * excluded: a long conversation that read a lot in a previous turn has
+ * not stalled the turn being served now.
+ */
+function collectCurrentTurnToolCalls(
+  msgs: ReadonlyArray<vscode.LanguageModelChatRequestMessage>,
+): TurnToolCall[] {
+  let start = 0;
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i];
+    if (m === undefined) continue;
+    if (m.role !== vscode.LanguageModelChatMessageRole.User) continue;
+    // A user turn that is only tool results is the loop's own feedback,
+    // not the human asking again: keep walking back.
+    if (isToolResultOnlyMessage(m)) continue;
+    start = i + 1;
+    break;
+  }
+  const calls: TurnToolCall[] = [];
+  for (const m of msgs.slice(start)) {
+    const parts =
+      typeof m.content === 'string' ? [new vscode.LanguageModelTextPart(m.content)] : m.content;
+    for (const p of parts) {
+      if (p instanceof vscode.LanguageModelToolCallPart) {
+        calls.push({ name: p.name, input: p.input });
+      }
+    }
+  }
+  return calls;
+}
+
+/** True when a message carries tool results but no user-authored text. */
+function isToolResultOnlyMessage(m: vscode.LanguageModelChatRequestMessage): boolean {
+  const parts =
+    typeof m.content === 'string' ? [new vscode.LanguageModelTextPart(m.content)] : m.content;
+  let sawResult = false;
+  for (const p of parts) {
+    if (p instanceof vscode.LanguageModelToolResultPart) {
+      sawResult = true;
+      continue;
+    }
+    if (p instanceof vscode.LanguageModelTextPart && p.value.trim().length > 0) return false;
+  }
+  return sawResult;
 }

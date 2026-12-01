@@ -2406,3 +2406,135 @@ describe('ChatProvider — emergency sizing and review gating', () => {
     ok(shown.some((v) => v.includes('content filter')));
   });
 });
+
+describe('ChatProvider — turn discipline', () => {
+  /**
+   * Build a history that looks like an agent loop mid-turn: a user
+   * request, then assistant turns carrying tool calls, then the tool
+   * results the host fed back.
+   */
+  function stalledHistory(readCalls: number): vscode.LanguageModelChatRequestMessage[] {
+    const messages: vscode.LanguageModelChatRequestMessage[] = [
+      new vscode.LanguageModelChatMessage(vscode.LanguageModelChatMessageRole.User, 'fix the bug'),
+    ];
+    for (let i = 0; i < readCalls; i += 1) {
+      messages.push(
+        new vscode.LanguageModelChatMessage(vscode.LanguageModelChatMessageRole.Assistant, [
+          new vscode.LanguageModelToolCallPart(`call-${String(i)}`, 'view', {
+            path: `src/file-${String(i)}.ts`,
+          }),
+        ]),
+      );
+      messages.push(
+        new vscode.LanguageModelChatMessage(vscode.LanguageModelChatMessageRole.User, [
+          new vscode.LanguageModelToolResultPart(`call-${String(i)}`, [
+            new vscode.LanguageModelTextPart(`contents of file ${String(i)}`),
+          ]),
+        ]),
+      );
+    }
+    return messages;
+  }
+
+  it('tells the model to stop when the turn has only read files', async () => {
+    const client = makeFakeClient([[{ textDelta: 'ok' }, { finishReason: 'stop' }]]);
+    const provider = new ChatProvider(
+      makeRecordingLogger(),
+      makeProvider({ has: true, value: API_KEY }),
+      client,
+      makeCatalog([M3]),
+    );
+    await provider.provideLanguageModelChatResponse(
+      toLanguageModelChatInformation(M3),
+      stalledHistory(10),
+      { tools: [], toolMode: vscode.LanguageModelChatToolMode.Auto },
+      makeProgress().progress,
+      new vscode.CancellationTokenSource().token,
+    );
+    const sent = client.calls[0]?.request;
+    ok(sent, 'expected the provider to send a request');
+    match(sent?.systemPrompt ?? '', /Stop exploring/i);
+  });
+
+  it('leaves the prompt alone when the turn has read only a little', async () => {
+    const client = makeFakeClient([[{ textDelta: 'ok' }, { finishReason: 'stop' }]]);
+    const provider = new ChatProvider(
+      makeRecordingLogger(),
+      makeProvider({ has: true, value: API_KEY }),
+      client,
+      makeCatalog([M3]),
+    );
+    await provider.provideLanguageModelChatResponse(
+      toLanguageModelChatInformation(M3),
+      stalledHistory(2),
+      { tools: [], toolMode: vscode.LanguageModelChatToolMode.Auto },
+      makeProgress().progress,
+      new vscode.CancellationTokenSource().token,
+    );
+    const sent = client.calls[0]?.request;
+    ok(sent, 'expected the provider to send a request');
+    ok(!(sent?.systemPrompt ?? '').includes('Stop exploring'));
+  });
+
+  it('tells the model to stop when the same call repeats', async () => {
+    const client = makeFakeClient([[{ textDelta: 'ok' }, { finishReason: 'stop' }]]);
+    const provider = new ChatProvider(
+      makeRecordingLogger(),
+      makeProvider({ has: true, value: API_KEY }),
+      client,
+      makeCatalog([M3]),
+    );
+    const messages: vscode.LanguageModelChatRequestMessage[] = [
+      new vscode.LanguageModelChatMessage(vscode.LanguageModelChatMessageRole.User, 'run the check'),
+    ];
+    for (let i = 0; i < 4; i += 1) {
+      messages.push(
+        new vscode.LanguageModelChatMessage(vscode.LanguageModelChatMessageRole.Assistant, [
+          new vscode.LanguageModelToolCallPart(`call-${String(i)}`, 'bash', { command: 'ls' }),
+        ]),
+      );
+      messages.push(
+        new vscode.LanguageModelChatMessage(vscode.LanguageModelChatMessageRole.User, [
+          new vscode.LanguageModelToolResultPart(`call-${String(i)}`, [
+            new vscode.LanguageModelTextPart('same output'),
+          ]),
+        ]),
+      );
+    }
+    await provider.provideLanguageModelChatResponse(
+      toLanguageModelChatInformation(M3),
+      messages,
+      { tools: [], toolMode: vscode.LanguageModelChatToolMode.Auto },
+      makeProgress().progress,
+      new vscode.CancellationTokenSource().token,
+    );
+    const sent = client.calls[0]?.request;
+    ok(sent, 'expected the provider to send a request');
+    match(sent?.systemPrompt ?? '', /same .*call/i);
+  });
+
+  it('does not count reads from an earlier turn against the current one', async () => {
+    const client = makeFakeClient([[{ textDelta: 'ok' }, { finishReason: 'stop' }]]);
+    const provider = new ChatProvider(
+      makeRecordingLogger(),
+      makeProvider({ has: true, value: API_KEY }),
+      client,
+      makeCatalog([M3]),
+    );
+    const earlier = stalledHistory(10);
+    const now = new vscode.LanguageModelChatMessage(
+      vscode.LanguageModelChatMessageRole.User,
+      'now do the edit',
+    );
+    await provider.provideLanguageModelChatResponse(
+      toLanguageModelChatInformation(M3),
+      [...earlier, now],
+      { tools: [], toolMode: vscode.LanguageModelChatToolMode.Auto },
+      makeProgress().progress,
+      new vscode.CancellationTokenSource().token,
+    );
+    const sent = client.calls[0]?.request;
+    ok(sent, 'expected the provider to send a request');
+    ok(!(sent?.systemPrompt ?? '').includes('Stop exploring'));
+  });
+});

@@ -6,6 +6,27 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.2] — 2026-11-30
+
+Stops a turn from reading without ever changing anything.
+
+### Added
+
+- **A turn that stalls is told to act.** A model can spend a whole turn
+  opening files it already opened and grepping for things it already
+  grepped. Every one of those calls is individually reasonable, so nothing in
+  the request stream looked wrong — but the turn made no progress and the
+  user waited for an edit that never came. Two patterns are now detected:
+  a run of read-only calls with no write among them, and the same call made
+  again and again. When one trips, the model is told to stop exploring and
+  make the change, or to answer the question with what it already has.
+
+  The repeat rule compares the call's arguments as well as its name, so
+  three greps with different patterns count as three different questions.
+  Only the current turn's calls are assessed — the host resends the whole
+  conversation on every round, so reads from an earlier turn do not count
+  against the turn being served.
+
 ## [0.14.1] — 2026-11-24
 
 Fixes VS Code's thinking-level control, which had nothing to bind to.
